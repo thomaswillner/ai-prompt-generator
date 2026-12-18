@@ -50,3 +50,32 @@ jobs:
             ([.diagnostics[] | select(.severity == "error" and .location.path == "lint-canary/_bad.html") | .category] | sort) ==
             ["lint/correctness/noDuplicateAttributes", "lint/suspicious/noDebugger"]
           ' "$result"
+
+      - name: Check JavaScript in event attributes
+        run: |
+          python3 -I - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import os
+
+          class Handlers(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.bodies = []
+
+              def handle_starttag(self, tag, attrs):
+                  for name, value in attrs:
+                      if name.startswith("on") and value:
+                          self.bodies.append(value)
+
+          parser = Handlers()
+          parser.feed(Path("index.html").read_text(encoding="utf-8"))
+          parser.close()
+          print(f"Checking {len(parser.bodies)} event handlers")
+          with (Path(os.environ["RUNNER_TEMP"]) / "handlers.js").open("x", encoding="utf-8") as out:
+              for n, body in enumerate(parser.bodies):
+                  print(f"function handler{n}(event) {{\n{body}\n}}", file=out)
+          PY
+          # Each wrapper references globals defined by the page.
+          "$RUNNER_TEMP/biome" lint --only=correctness --only=suspicious \
+            --skip=correctness/noUndeclaredVariables "$RUNNER_TEMP/handlers.js"
