@@ -1,0 +1,81 @@
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Biome 2.6.11
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --max-time 90 -o biome https://github.com/biomejs/biome/releases/download/%40biomejs/biome%402.6.11/biome-linux-x64
+          echo "c94c3ec02725db5bbeef2904990238f0321e8ba7c6a9f98b94f294719b0d3173  biome" | sha256sum -c -
+          chmod +x biome
+          ./biome --version
+
+      - name: Define the lint command only in the CI checkout
+        run: |
+          set -C
+          cat > package.json <<'JSON'
+          {"private":true,"scripts":{"lint":"\"$RUNNER_TEMP/biome\" lint --only=correctness --only=suspicious --max-diagnostics=none index.html"}}
+          JSON
+
+      - name: Check the page and its inline scripts
+        run: npm run lint
+
+      # Jekyll excludes underscore-prefixed files from the published site.
+      - name: Require the broken example to fail
+        run: "! npm run lint -- lint-canary/_bad.html"
+
+      - name: Confirm both diagnostics came from the canary
+        run: |
+          result="$RUNNER_TEMP/canary.json"
+          rc=0
+          npm run --silent lint -- lint-canary/_bad.html --reporter=json > "$result" || rc=$?
+          test "$rc" = 1
+          jq -e '
+            .summary.unchanged == 2 and .summary.skipped == 0 and .summary.errors == 2 and
+            ([.diagnostics[] | select(.severity == "error" and .location.path == "lint-canary/_bad.html") | .category] | sort) ==
+            ["lint/correctness/noDuplicateAttributes", "lint/suspicious/noDebugger"]
+          ' "$result"
+
+      - name: Check JavaScript in event attributes
+        run: |
+          python3 -I - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import os
+
+          class Handlers(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.bodies = []
+
+              def handle_starttag(self, tag, attrs):
+                  for name, value in attrs:
+                      if name.startswith("on") and value:
+                          self.bodies.append(value)
+
+          parser = Handlers()
+          parser.feed(Path("index.html").read_text(encoding="utf-8"))
+          parser.close()
+          print(f"Checking {len(parser.bodies)} event handlers")
+          with (Path(os.environ["RUNNER_TEMP"]) / "handlers.js").open("x", encoding="utf-8") as out:
+              for n, body in enumerate(parser.bodies):
+                  print(f"function handler{n}(event) {{\n{body}\n}}", file=out)
+          PY
+          # Each wrapper references globals defined by the page.
+          "$RUNNER_TEMP/biome" lint --only=correctness --only=suspicious \
+            --skip=correctness/noUndeclaredVariables "$RUNNER_TEMP/handlers.js"
